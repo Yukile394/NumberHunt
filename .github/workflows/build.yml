@@ -1,0 +1,167 @@
+name: Build NumberHunt Game.zip
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Start timer
+        id: timer
+        run: echo "start=$SECONDS" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pillow
+
+      - name: Generate placeholder assets
+        run: python tools/generate_assets.py | tee -a Log.txt
+
+      - name: Syntax check (py_compile)
+        run: |
+          echo "--- Syntax check ---" | tee -a Log.txt
+          find . -name "*.py" -not -path "./.git/*" -print0 | xargs -0 python -m py_compile
+          echo "OK: syntax check passed" | tee -a Log.txt
+
+      - name: Import check (headless SDL)
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          echo "--- Import check ---" | tee -a Log.txt
+          python -c "import sys; sys.path.insert(0, '.'); import src.game; print('OK: src.game imports cleanly')" | tee -a Log.txt
+
+      - name: Missing file / folder check
+        run: |
+          echo "--- File/folder check ---" | tee -a Log.txt
+          python - <<'PY' | tee -a Log.txt
+          from pathlib import Path
+          required_files = ["main.py", "requirements.txt", "config.json", "README.md", "LICENSE", ".gitignore"]
+          required_dirs = ["assets", "backgrounds", "sounds", "fonts", "icons", "particles", "src"]
+          missing = [f for f in required_files if not Path(f).is_file()]
+          missing += [d for d in required_dirs if not Path(d).is_dir()]
+          if missing:
+              print("HATA: eksik dosya/klasor ->", missing)
+              raise SystemExit(1)
+          print("OK: tum zorunlu dosya ve klasorler mevcut")
+          PY
+
+      - name: Requirements check
+        run: |
+          echo "--- Requirements check ---" | tee -a Log.txt
+          pip check | tee -a Log.txt || echo "UYARI: pip check bagimlilik ceakismasi bildirdi" | tee -a Log.txt
+
+      - name: Config check
+        run: |
+          echo "--- Config check ---" | tee -a Log.txt
+          python -c "
+          import json
+          with open('config.json', encoding='utf-8') as f:
+              cfg = json.load(f)
+          required = ['screen_width','screen_height','fps','target_score','lane_count']
+          missing = [k for k in required if k not in cfg]
+          if missing:
+              raise SystemExit(f'HATA: config.json eksik alanlar: {missing}')
+          print('OK: config.json gecerli')
+          " | tee -a Log.txt
+
+      - name: README check
+        run: |
+          echo "--- README check ---" | tee -a Log.txt
+          python - <<'PY' | tee -a Log.txt
+          from pathlib import Path
+          text = Path("README.md").read_text(encoding="utf-8")
+          required_sections = ["Kurulum", "Pydroid 3", "Windows", "Linux", "Calistirma", "Sorun Giderme"]
+          missing = [s for s in required_sections if s not in text]
+          if missing:
+              print("UYARI: README bolumleri eksik olabilir ->", missing)
+          else:
+              print("OK: README zorunlu bolumleri iceriyor")
+          PY
+
+      - name: Build smoke test (headless run)
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          echo "--- Build smoke test ---" | tee -a Log.txt
+          python -c "
+          import sys, time
+          sys.path.insert(0, '.')
+          from src.game import Game
+          g = Game()
+          g.state = 'playing'
+          for _ in range(120):
+              g.update(1/60, time.time())
+          print('OK: 120 frame simulasyonu hatasiz tamamlandi, skor:', g.player.count)
+          " | tee -a Log.txt
+
+      - name: Create Game.zip
+        run: |
+          mkdir -p dist
+          zip -r dist/Game.zip . \
+            -x ".git/*" ".github/*" "dist/*" "__pycache__/*" "*/__pycache__/*" "*.pyc" "Log.txt" "BuildReport.txt"
+          echo "OK: Game.zip olusturuldu"
+
+      - name: Generate build report
+        run: |
+          END_TIME=$SECONDS
+          START_TIME=${{ steps.timer.outputs.start }}
+          ELAPSED=$((END_TIME - START_TIME))
+          PY_LINES=$(find . -name "*.py" -not -path "./.git/*" -print0 | xargs -0 cat | wc -l)
+          ZIP_SIZE=$(du -h dist/Game.zip | cut -f1)
+          {
+            echo "=== NumberHunt Build Raporu ==="
+            echo "Python Version: $(python --version)"
+            echo "Workflow Time: ${ELAPSED}s"
+            echo "Created Files:"
+            find . -type f -not -path "./.git/*" -not -path "./dist/*" | sort
+            echo ""
+            echo "Generated Assets:"
+            find assets icons -type f -name "*.png" 2>/dev/null || echo "(yok)"
+            echo ""
+            echo "ZIP Size: ${ZIP_SIZE}"
+            echo "Toplam Satir Sayisi (Python): ${PY_LINES}"
+            echo "Build Success: true"
+          } > BuildReport.txt
+          cat BuildReport.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NumberHunt-build
+          path: |
+            dist/Game.zip
+            README.md
+            requirements.txt
+            BuildReport.txt
+            Log.txt
+
+      - name: Create GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: NumberHunt build ${{ github.run_number }}
+          files: |
+            dist/Game.zip
+            README.md
+            requirements.txt
+            BuildReport.txt
+            Log.txt
